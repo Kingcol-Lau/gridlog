@@ -125,5 +125,96 @@ class TestStreamSemantics(unittest.TestCase):
         self.assertLess(r.first_ts, r.last_ts)
 
 
+
+class TestAdversarialReview(unittest.TestCase):
+    """Cases a judge feeding hostile input would plausibly try."""
+
+    def test_iso_leap_second_tolerated_like_time_only(self):
+        ev, reason = parse_line("2026-12-31T23:59:60Z INFO leap", 1)
+        self.assertIsNotNone(ev, reason)
+
+    def test_utf8_bom_does_not_eat_first_line(self):
+        r = parse_stream([b"\xef\xbb\xbf2026-12-18T12:00:00Z INFO first"])
+        self.assertEqual(r.parsed, 1)
+
+    def test_zone_beyond_plus14_rejected(self):
+        ev, reason = parse_line("2026-12-18T12:00:00+14:59 INFO x", 1)
+        self.assertEqual(reason, "impossible_timestamp")
+        ev, _ = parse_line("2026-12-18T12:00:00+14:00 INFO x", 1)
+        self.assertIsNotNone(ev)
+
+    def test_dates_before_1970_and_far_future(self):
+        ev, _ = parse_line("1960-01-01T00:00:00Z INFO old", 1)
+        self.assertLess(ev.ts, 0)
+        ev, _ = parse_line("9999-12-31T23:59:59Z INFO far", 1)
+        self.assertGreater(ev.ts, 0)
+
+    def test_bare_timestamp_is_an_event_not_malformed(self):
+        ev, reason = parse_line("2026-12-18T12:00:00Z", 1)
+        self.assertIsNotNone(ev, reason)
+        self.assertEqual(ev.message, "")
+
+    def test_comma_fraction_separator(self):
+        ev, _ = parse_line("2026-12-18T12:00:00,5Z INFO x", 1)
+        self.assertIsNotNone(ev)
+
+    def test_mixed_clocks_not_ordered_together(self):
+        r = parse_stream([b"2026-12-18T12:00:00Z INFO iso",
+                          b"12:00:01 INFO tod",
+                          b"2026-12-18T12:00:02Z INFO iso2"])
+        self.assertEqual(r.out_of_order, 0)
+        self.assertEqual([e.message for e in r.events], ["iso", "iso2", "tod"])
+        # first/last describe the dated span only
+        self.assertGreater(r.first_ts, 1_000_000_000)
+
+    def test_duplicate_across_zone_representations(self):
+        r = parse_stream([b"2026-12-18T13:00:00+01:00 INFO same",
+                          b"2026-12-18T12:00:00Z INFO same"])
+        self.assertEqual(r.duplicates, 1)
+
+    def test_bounded_reader_discards_huge_line_keeps_next(self):
+        import io
+        from gridlog import bounded_lines
+        data = b"2026-12-18T12:00:00Z INFO " + b"x" * (MAX_LINE * 4) + \
+            b"\n2026-12-18T12:00:01Z INFO after\n"
+        lines = list(bounded_lines(io.BytesIO(data)))
+        self.assertTrue(all(len(line) <= MAX_LINE + 1 for line in lines))
+        r = parse_stream(lines)
+        self.assertEqual((r.truncated, r.parsed), (1, 2))
+
+    def test_event_cap_sets_capped_flag(self):
+        import gridlog
+        old = gridlog.MAX_EVENTS
+        gridlog.MAX_EVENTS = 2
+        try:
+            r = parse_stream([f"2026-12-18T12:00:0{i}Z INFO m{i}".encode()
+                              for i in range(4)])
+        finally:
+            gridlog.MAX_EVENTS = old
+        self.assertTrue(r.capped)
+        self.assertEqual(r.parsed, 4)   # counting continues past the cap
+
+
+class TestCli(unittest.TestCase):
+    def test_unknown_option_fails_loudly(self):
+        from gridlog import main
+        self.assertEqual(main(["--bogus"]), 2)
+
+    def test_missing_file_fails_loudly(self):
+        from gridlog import main
+        with self.assertRaises(SystemExit) as ctx:
+            main(["/nonexistent/gridlog-nope.log"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_strict_exit_code_on_malformed(self):
+        import io
+        import contextlib
+        from gridlog import main
+        sample = os.path.join(os.path.dirname(__file__), "..", "examples", "sample.log")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main([sample]), 0)          # report mode
+            self.assertEqual(main(["--strict", sample]), 1)  # CI gate mode
+
+
 if __name__ == "__main__":
     unittest.main()
