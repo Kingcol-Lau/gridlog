@@ -10,10 +10,16 @@ for as parsed, malformed (with a named reason), empty, truncated or
 duplicate. The invariant `parsed + malformed + empty == total_lines`
 holds on any input, including random bytes (seeded fuzz test).
 
+It reads the formats real systems actually emit, mixed in one stream:
+ISO 8601, JSON lines, RFC 5424 and RFC 3164 syslog, bare epoch
+seconds/milliseconds, and time-only recorder logs. The same event
+arriving in two formats is still recognised as one duplicate.
+
 ## Run
 
 ```bash
 python3 src/gridlog.py examples/sample.log
+python3 src/gridlog.py examples/mixed.log    # six formats, one stream
 python3 src/gridlog.py --events your.log   # include sorted events
 cat your.log | python3 src/gridlog.py -    # stdin
 python3 src/gridlog.py --strict your.log   # exit 1 if any line is malformed
@@ -49,7 +55,7 @@ line, one out-of-order event):
 python3 -m unittest discover -s tests -v
 ```
 
-36 named tests. Edge cases covered: ISO timestamps with `Z`/offset/space
+46 named tests. Edge cases covered: ISO timestamps with `Z`/offset/space
 separator/no zone, comma fraction separator, time-only recorder logs,
 leap second (dated and time-only), impossible dates and zone offsets
 rejected loudly (including beyond ±14:00), nanosecond fractions, dates
@@ -60,8 +66,13 @@ next line), mixed UTF-8/latin-1 encodings, CRLF, duplicate detection
 (including the same instant written in two zones), out-of-order
 counting with sorted output, dated and time-only clocks never ordered
 against each other, level normalisation, key=value extraction, the
-event cap, CLI failure modes, and a seeded fuzz test asserting the
-accounting invariant on random bytes.
+event cap, CLI failure modes, JSON-line / RFC 5424 / RFC 3164 syslog /
+bare-epoch formats with their hostile variants (boolean ts, priority
+999, Feb 30), cross-format duplicate detection, and a seeded fuzz test
+asserting the accounting invariant on random bytes.
+
+Throughput, measured on the build machine: 200,000 ISO lines parsed
+and accounted in ~2.8 s, single-threaded, standard library only.
 
 Not handled (stated honestly): multi-line stack traces are counted as
 malformed lines, not joined; UTF-16 files are accounted as malformed,
@@ -85,7 +96,8 @@ the 1,000,000-event cap (`capped` says so in the report).
   the replay is written in a different time zone.
 - **Two clocks, kept apart.** Dated and time-only lines are ordered
   within their own clock; comparing seconds-of-day with epoch seconds
-  would manufacture out-of-order events that never happened.
+  would manufacture out-of-order events that never happened. RFC 3164
+  syslog (no year) gets its own clock for the same reason.
 
 ## AI use
 

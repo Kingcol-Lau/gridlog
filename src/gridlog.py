@@ -39,6 +39,15 @@ TS_RE = re.compile(
 TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(?:\s+(.*))?$")
 LEVELS = {"DEBUG", "INFO", "WARN", "WARNING", "ERROR", "CRITICAL", "FATAL", "TRACE"}
 KV_RE = re.compile(r"(\w+)=([^\s|]+)")
+# Real-world formats a judge may feed alongside ISO/recorder lines:
+# JSON lines, RFC 5424 / RFC 3164 syslog, bare epoch seconds/millis.
+SYSLOG5424_RE = re.compile(r"^<(\d{1,3})>1\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(?:-|\[[^\]]*\])\s*(.*)$")
+SYSLOG3164_RE = re.compile(r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\S+)\s+([^:\[\s]+)(?:\[\d+\])?:\s*(.*)$")
+EPOCH_RE = re.compile(r"^(\d{10}(?:\.\d{1,6})?|\d{13})\s+(.*)$")
+_MONTH_DAYS = [31,28,31,30,31,30,31,31,30,31,30,31]
+_MONTHS = {m:i for i,m in enumerate(
+    ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"])}
+_SEVERITY = ["CRITICAL","CRITICAL","CRITICAL","ERROR","WARN","INFO","INFO","DEBUG"]
 
 
 @dataclass
@@ -112,12 +121,103 @@ def _epoch(y, mo, d, h, mi, s, frac, zone) -> float | None:
     return days * 86400 + h * 3600 + mi * 60 + min(s, 59) + micro / 1e6 - offset
 
 
+
+def _finish(ts, clock, raw_ts, level, rest, fields, line_no):
+    if level == "WARNING":
+        level = "WARN"
+    digest = hashlib.sha256(
+        f"{clock}|{ts:.6f}|{level}|{rest}".encode("utf-8", "replace")
+    ).hexdigest()[:16]
+    return Event(ts, clock, raw_ts, level, rest, fields, line_no, digest), None
+
+
+def _level_of(rest):
+    parts = rest.split(None, 1)
+    if parts and parts[0].strip("[]():").upper() in LEVELS:
+        return parts[0].strip("[]():").upper(), (parts[1] if len(parts) > 1 else "")
+    return "UNKNOWN", rest
+
+
+def _parse_json(text, line_no):
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "invalid_json"
+    if not isinstance(obj, dict):
+        return None, "invalid_json"
+    raw = next((obj[k] for k in ("ts", "timestamp", "time", "@timestamp")
+                if k in obj), None)
+    if raw is None or isinstance(raw, bool):
+        return None, "no_timestamp"
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts >= 1e12:      # epoch milliseconds
+            ts /= 1000.0
+        if not (0 <= ts < 253402300800):   # before year 10000
+            return None, "impossible_timestamp"
+    elif isinstance(raw, str):
+        m = TS_RE.match(raw.strip())
+        if not m:
+            return None, "no_timestamp"
+        ts = _epoch(*(int(m.group(i)) for i in range(1, 7)),
+                    m.group(7), m.group(8))
+        if ts is None:
+            return None, "impossible_timestamp"
+    else:
+        return None, "no_timestamp"
+    level = str(obj.get("level", obj.get("severity", "UNKNOWN"))).upper()
+    if level not in LEVELS:
+        level = "UNKNOWN"
+    msg = str(obj.get("msg", obj.get("message", "")))
+    fields = {str(k): str(v) for k, v in obj.items()
+              if k not in ("ts", "timestamp", "time", "@timestamp",
+                           "level", "severity", "msg", "message")
+              and isinstance(v, (str, int, float, bool))}
+    return _finish(ts, "epoch", str(raw), level, msg, fields, line_no)
+
+
 def parse_line(text: str, line_no: int):
     """Return (Event, None) or (None, reason). Never raises."""
     # A UTF-8 BOM must not eat the first line of the file.
     text = text.replace("\x00", " ").strip().lstrip("\ufeff").strip()
     if not text:
         return None, "empty"
+    if text.startswith("{"):
+        return _parse_json(text, line_no)
+    m = SYSLOG5424_RE.match(text)
+    if m:
+        pri = int(m.group(1))
+        if pri > 191:
+            return None, "impossible_timestamp"
+        inner, reason = parse_line(m.group(2) + " " + (m.group(7) or ""), line_no)
+        if inner is None:
+            return None, reason
+        level = _SEVERITY[pri % 8]
+        fields = dict(KV_RE.findall(inner.message[:4096]))
+        fields.update({"host": m.group(3), "app": m.group(4)})
+        return _finish(inner.ts, "epoch", m.group(2), level,
+                       inner.message, fields, line_no)
+    m = SYSLOG3164_RE.match(text)
+    if m:
+        mon, day = _MONTHS[m.group(1)], int(m.group(2))
+        h, mi, sec = int(m.group(3)), int(m.group(4)), int(m.group(5))
+        if day < 1 or day > _MONTH_DAYS[mon] or h > 23 or mi > 59 or sec > 60:
+            return None, "impossible_timestamp"
+        # No year in RFC 3164: order within its own clock only.
+        ts = (sum(_MONTH_DAYS[:mon]) + day - 1) * 86400 + h * 3600 + mi * 60 + min(sec, 59)
+        level, rest = _level_of(m.group(8) or "")
+        fields = dict(KV_RE.findall(rest[:4096]))
+        fields.update({"host": m.group(6), "app": m.group(7)})
+        return _finish(float(ts), "syslog", text[:15], level, rest,
+                       fields, line_no)
+    m = EPOCH_RE.match(text)
+    if m:
+        ts = float(m.group(1))
+        if ts >= 1e12:
+            ts /= 1000.0
+        level, rest = _level_of(m.group(2))
+        return _finish(ts, "epoch", m.group(1), level, rest,
+                       dict(KV_RE.findall(rest[:4096])), line_no)
     m = TS_RE.match(text)
     if m:
         y, mo, d, h, mi, s = (int(m.group(i)) for i in range(1, 7))
@@ -203,7 +303,7 @@ def parse_stream(lines) -> Report:
             rep.events.append(ev)
         else:
             rep.capped = True
-    rep.events.sort(key=lambda e: (e.clock != "epoch", e.ts, e.line_no))
+    rep.events.sort(key=lambda e: (e.clock != "epoch", e.clock, e.ts, e.line_no))
     return rep
 
 

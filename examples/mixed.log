@@ -1,0 +1,8 @@
+2026-12-18T12:00:00Z INFO iso line freq=50.02
+{"ts":"2026-12-18T12:00:01Z","level":"WARN","msg":"json line","freq":49.81}
+<134>1 2026-12-18T12:00:02Z gateway ppc 42 ID1 - rfc5424 syslog line
+Dec 18 12:00:03 gateway ppc[7]: rfc3164 syslog line
+1797595204 INFO bare epoch line
+12:00:05.500 recorder time-only line P=24986.7
+this line has no timestamp and is counted, not dropped
+2026-12-18T12:00:00Z INFO iso line freq=50.02

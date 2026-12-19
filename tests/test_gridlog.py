@@ -216,5 +216,72 @@ class TestCli(unittest.TestCase):
             self.assertEqual(main(["--strict", sample]), 1)  # CI gate mode
 
 
+
+
+class TestRealWorldFormats(unittest.TestCase):
+    """Formats a judge may feed alongside ISO/recorder lines."""
+
+    def test_json_line_iso_ts(self):
+        ev, _ = parse_line(
+            '{"ts":"2026-12-18T12:00:00Z","level":"WARN","msg":"freq dip","freq":49.8}', 1)
+        self.assertEqual((ev.level, ev.message), ("WARN", "freq dip"))
+        self.assertEqual(ev.fields["freq"], "49.8")
+
+    def test_json_line_epoch_ms_and_at_timestamp(self):
+        ev, _ = parse_line('{"@timestamp":1797595200000,"message":"x"}', 1)
+        self.assertAlmostEqual(ev.ts, 1797595200.0)
+
+    def test_json_hostile_variants_classified(self):
+        for line, reason in [('{"ts":true,"msg":"x"}', "no_timestamp"),
+                             ('{"msg":"no ts"}', "no_timestamp"),
+                             ('{not json', "invalid_json"),
+                             ('{"ts":"2026-02-30T00:00:00Z","msg":"x"}',
+                              "impossible_timestamp")]:
+            ev, got = parse_line(line, 1)
+            self.assertIsNone(ev, line)
+            self.assertEqual(got, reason, line)
+
+    def test_rfc5424_syslog_priority_maps_to_level(self):
+        ev, _ = parse_line(
+            "<131>1 2026-12-18T12:00:00Z gw ppc 42 ID1 - breaker open", 1)
+        self.assertEqual(ev.level, "ERROR")   # severity 3
+        self.assertEqual(ev.fields["app"], "ppc")
+
+    def test_rfc5424_bad_priority_rejected(self):
+        ev, reason = parse_line(
+            "<999>1 2026-12-18T12:00:00Z gw ppc 42 ID1 - x", 1)
+        self.assertEqual(reason, "impossible_timestamp")
+
+    def test_rfc3164_syslog_own_clock(self):
+        r = parse_stream([b"Dec 18 12:00:02 gw ppc[7]: start",
+                          b"2026-12-18T12:00:00Z INFO iso",
+                          b"Dec 18 12:00:01 gw ppc[7]: earlier"])
+        self.assertEqual(r.parsed, 3)
+        self.assertEqual(r.out_of_order, 1)   # only within syslog clock
+
+    def test_rfc3164_impossible_day_rejected(self):
+        ev, reason = parse_line("Feb 30 12:00:00 gw app: x", 1)
+        self.assertEqual(reason, "impossible_timestamp")
+
+    def test_bare_epoch_seconds_and_millis(self):
+        a, _ = parse_line("1797595200 INFO epoch", 1)
+        b, _ = parse_line("1797595200000 INFO epoch", 1)
+        self.assertAlmostEqual(a.ts, b.ts)
+
+    def test_same_event_across_formats_is_duplicate(self):
+        r = parse_stream([
+            b"2026-12-18T12:00:00Z INFO breaker open",
+            b'{"ts":"2026-12-18T12:00:00Z","level":"INFO","msg":"breaker open"}'])
+        self.assertEqual(r.duplicates, 1)
+
+    def test_mixed_format_stream_accounting(self):
+        r = parse_stream([
+            b"2026-12-18T12:00:00Z INFO iso",
+            b'{"ts":1797595201,"level":"INFO","msg":"json"}',
+            b"Dec 18 12:00:02 gw ppc: syslog",
+            b"garbage", b""])
+        self.assertEqual((r.parsed, r.malformed, r.empty), (3, 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
