@@ -126,7 +126,7 @@ def parse_line(text: str, line_no: int):
         if level == "WARNING":
             level = "WARN"
         rest = parts[1] if len(parts) > 1 else ""
-    fields = dict(KV_RE.findall(rest))
+    fields = dict(KV_RE.findall(rest[:4096]))  # bounded: hostile huge lines
     digest = hashlib.sha256(f"{raw_ts}|{level}|{rest}".encode("utf-8", "replace")).hexdigest()[:16]
     return Event(ts, raw_ts, level, rest, fields, line_no, digest), None
 
